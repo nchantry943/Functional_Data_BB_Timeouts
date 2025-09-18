@@ -1,0 +1,317 @@
+---
+title: "Project"
+format: html
+editor: visual
+---
+
+```{r, warning = FALSE, include = FALSE}
+library(ncaahoopR)
+library(stringr)
+library(refund)
+library(npreg)
+library(patchwork)
+library(fdapace)
+library(fda)
+library(reshape2)
+library(tidyverse)
+library(dplyr)
+
+# Data Cleaning
+ids <- get_game_ids('BYU')
+
+pbp <- get_pbp_game(ids)
+
+
+
+# Initial filtering and timeout classification
+df <- pbp |>
+  filter(date < '2025-03-09') %>%
+  mutate(
+    secs_elapsed = 2400 - secs_remaining,
+    BYU_Timeout = as.integer(str_detect(description, 'BYU Timeout')),
+    Media_Timeout = as.integer(str_detect(description, 'Official TV Timeout')),
+    Opp_Timeout = as.integer(str_detect(description, 'Timeout') &
+                              !BYU_Timeout & !Media_Timeout),
+    naive_win_prob = if_else(home != 'BYU', 1 - naive_win_prob, naive_win_prob),
+    IsHome = ifelse(home == 'BYU', 1,0)
+  )  %>% dplyr::select(game_id, home, secs_elapsed, win_prob, naive_win_prob,
+         BYU_Timeout, Media_Timeout, Opp_Timeout, IsHome)
+
+# write.csv(df, './project1.csv')
+# df <- read.csv('project1.csv')
+```
+
+```{r}
+
+tos <- df %>% 
+  mutate(timeout_ID = 
+           ifelse((BYU_Timeout == 1 | Media_Timeout == 1 | Opp_Timeout == 1),
+                  as.numeric(paste0(str_sub(game_id, start=-5),as.character(secs_elapsed))), NA),
+         last_timeout = ifelse((BYU_Timeout == 1 | Media_Timeout == 1 | Opp_Timeout == 1),
+                  secs_elapsed, NA)) %>% 
+  fill(last_timeout, .direction = 'down') %>% 
+  filter(secs_elapsed - last_timeout <=120) %>% 
+  filter(secs_elapsed <=2100) %>% 
+  mutate(naive_log_odds = log(naive_win_prob/(1-naive_win_prob)))
+
+tos2 <- tos %>% filter(!is.na(timeout_ID)) %>% dplyr::select(game_id, timeout_id = timeout_ID, secs_elapsed) 
+
+time_bins <- tibble(secs_elapsed = seq(0, 120, by = 1))
+to_bins <- expand_grid(timeout_id = unique(tos2$timeout_id), time_bins)
+
+game_time <- to_bins$secs_elapsed + rep(unique(tos2$secs_elapsed), each = 121)
+
+tos3 <- tibble(to_bins, game_time)
+
+tos4 <- tos3 %>% left_join(tos2, by = 'timeout_id') %>% 
+  dplyr::select(timeout_id, game_id, game_time, secs_since_to = secs_elapsed.x)
+
+tos5 <- tos %>% dplyr::select(game_id, secs_elapsed, naive_log_odds)
+
+tos6 <- left_join(tos4, tos5, by = c('game_id', 'game_time' = 'secs_elapsed')) %>%
+  group_by(game_id, game_time, secs_since_to) %>%
+  slice_tail(n = 1) %>%
+  ungroup() %>% 
+  fill(naive_log_odds, .direction = 'down')
+
+scalar_df <- tos |> filter(!is.na(timeout_ID)) |> dplyr::select(game_id, timeout_id = timeout_ID, BYU_Timeout, Media_Timeout, Opp_Timeout, IsHome) |>
+  mutate(Type = ifelse(BYU_Timeout == 1, 'BYU', ifelse(Opp_Timeout == 1, 'Opponent', 'Media'))) |>
+  dplyr::select(timeout_id, Type, IsHome)
+
+scalar_df_unique <- scalar_df %>%
+  group_by(timeout_id) %>%
+  slice(1) %>%
+  ungroup()
+```
+
+```{r}
+
+t <- 0:120
+
+odds_mat <- tos6 %>% dplyr::select(-game_id, -game_time) %>% 
+  pivot_wider(
+    names_from = secs_since_to,
+    values_from = naive_log_odds
+  ) %>% as.matrix()
+
+ids <- odds_mat[,1]
+
+odds_mat <- odds_mat[,-1]
+
+L <- MakeFPCAInputs(tVec = t, yVec = odds_mat, IDs = ids)[-1]
+```
+
+## Derivative Stuff
+```{r}
+odds_df <- as.data.frame(odds_mat)
+odds_df$id <- ids
+
+odds_long <- odds_df %>%
+  pivot_longer(
+    cols = -id,
+    names_to = "time",
+    values_to = "value"
+  ) %>%
+  mutate(time = as.numeric(time))
+
+optnsFPCA_y <- list(methodMuCovEst = 'smooth',
+                  methodSelectK = 'FVE',
+                  FVEthreshold = 0.99,
+                  error = TRUE)
+
+# Step 2: Prepare inputs for FPCA
+fpca_inputs <- MakeFPCAInputs(
+  tVec = odds_long$time,
+  yVec = odds_long$value,
+  IDs = odds_long$id
+)
+
+l2 <- FPCA(fpca_inputs$Ly, fpca_inputs$Lt, optns = optnsFPCA_y)
+
+derivs <- FPCAder(l2)
+
+deriv_mean <- derivs$mu
+
+ggplot() + 
+  geom_line(mapping = aes(x = t, y = deriv_mean), lwd = 1, color = 'darkblue') + 
+  labs(x = 'Time Since Timeout (seconds)',
+       y = 'Derivative of Log Odds') +
+  theme_minimal()
+
+```
+
+## FLM
+```{r}
+mat <- derivs$xiEst %*% t(derivs$phiDer)
+
+mu_der_mat <- matrix(rep(derivs$muDer, 293), nrow = 293, byrow = TRUE)
+
+response <- as.matrix(mu_der_mat + mat)
+
+x_df <- data.frame(Media = c(rep(1, 293)),
+                   BYU = ifelse(scalar_df_unique$Type == 'BYU', 1, 0),
+                   Opponenet = ifelse(scalar_df_unique$Type == 'Opponent', 1, 0))
+
+optnsFPCA <- list(methodMuCovEst = 'smooth',
+                  methodSelectK = 'FVE',
+                  FVEthreshold = 0.95,
+                  error = TRUE)
+ 
+YList <- MakeFPCAInputs(tVec = t, yVec = response)[-1]
+ 
+flm <- FLM(Y = YList, X = list(as.matrix(x_df)[,-1]), 
+                 optnsListY = optnsFPCA)
+
+```
+
+## Residual Bootstrapping
+```{r}
+set.seed(42) 
+B <- 100
+
+bootstrap_coefs <- matrix(NA, nrow = B, ncol = length(t))
+colnames(bootstrap_coefs) <- (1:121)
+bootstrap_ses <- bootstrap_coefs
+
+bootstrap_coefs2 <- bootstrap_coefs
+
+fitted_vals <- flm$yHat
+
+for(b in 1:B){
+  cat(paste0("\r", b))
+  resBoot <- scale(response - as.matrix(flm$yHat), scale = FALSE)[sample(1:nrow(flm$yHat), replace = TRUE),]
+  Ystar <- fitted_vals + resBoot
+  YList_boot <- MakeFPCAInputs(tVec = t, yVec = Ystar)
+  model_star <- FLM(Y = YList_boot, X = list(as.matrix(x_df[, -1])), optnsListY = optnsFPCA)
+  bootstrap_coefs[b, ] <- model_star$betaList[[1]][1,]
+  bootstrap_coefs2[b, ] <- model_star$betaList[[1]][2,]
+}
+
+taus <- apply(bootstrap_coefs, 2, sd)
+qbs <- abs(scale(bootstrap_coefs, center= colMeans(bootstrap_coefs), scale = taus))
+qcrit <- apply(qbs, 2, function(x) quantile(x, probs = 0.99))
+
+b1_Bootupper_BYU <- colMeans(bootstrap_coefs) + qcrit * taus
+b1_Bootlower_BYU <- colMeans(bootstrap_coefs) - qcrit * taus
+
+taus2 <- apply(bootstrap_coefs2, 2, sd)
+qbs2 <- abs(scale(bootstrap_coefs2, center= colMeans(bootstrap_coefs2), scale = taus2))
+qcrit2 <- apply(qbs2, 2, function(x) quantile(x, probs = 0.99))
+
+b1_Bootupper_OPP <- colMeans(bootstrap_coefs2) + qcrit2 * taus2
+b1_Bootlower_OPP <- colMeans(bootstrap_coefs2) - qcrit2 * taus2
+
+# plot(t,b1_Bootlower_BYU, type = 'l', ylim = c(min(b1_Bootlower_BYU), max(b1_Bootupper_BYU)))
+# lines(t,b1_Bootupper_BYU, type = 'l')
+# lines(t,flm$betaList[[1]][1,], type = 'l', lty = 3)
+# lines(t,colMeans(bootstrap_coefs), type = 'l', lty =2)
+# 
+# plot(t,b1_Bootlower_OPP, type = 'l', ylim = c(min(b1_Bootlower_OPP), max(b1_Bootupper_OPP)))
+# lines(t,b1_Bootupper_OPP, type = 'l')
+# lines(t,flm$betaList[[1]][2,], type = 'l', lty = 3)
+# lines(t,colMeans(bootstrap_coefs2), type = 'l', lty =2)
+```
+
+```{r}
+BYU_df <- tibble(
+  t = t,
+  lower = b1_Bootlower_BYU,
+  upper = b1_Bootupper_BYU,
+  mean = colMeans(bootstrap_coefs),
+  true = flm$betaList[[1]][1,]
+)
+
+BYU_long <- BYU_df %>%
+  pivot_longer(cols = c(mean, true), names_to = "type", values_to = "value")
+
+ggplot(BYU_df, aes(x = t)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "skyblue", alpha = 0.3) +
+  geom_line(data = BYU_long, aes(y = value, color = type), size = 1) +
+  labs(title = "BYU Coefficient Function with 99% Bands",
+       y = "Coefficient Estimate", color = "Curve",
+       x = "Time Since Timeout (seconds)") +
+  scale_color_manual(values = c("mean" = "blue", "true" = "black")) +
+  theme_minimal()
+
+OPP_df <- tibble(
+  t = t,
+  lower = b1_Bootlower_OPP,
+  upper = b1_Bootupper_OPP,
+  mean = colMeans(bootstrap_coefs2),
+  true = flm$betaList[[1]][2,]
+)
+
+OPP_long <- OPP_df %>%
+  pivot_longer(cols = c(mean, true), names_to = "type", values_to = "value")
+
+ggplot(OPP_df, aes(x = t)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "salmon", alpha = 0.3) +
+  geom_line(data = OPP_long, aes(y = value, color = type), size = 1) +
+  labs(title = "Opponent Coefficient Function with 99% Bands",
+       y = "Coefficient Estimate", color = "Curve",
+       x = "Time Since Timeout (seconds)") +
+  scale_color_manual(values = c("mean" = "red", "true" = "black")) +
+  theme_minimal()
+```
+
+
+## Home/Away
+```{r}
+x_df1 <- data.frame(Away = c(rep(1, 293)),
+                   Home = scalar_df_unique$IsHome)
+ 
+flm_home <- FLM(Y = YList, X = list(as.matrix(x_df1)[,-1]), 
+                 optnsListY = optnsFPCA)
+
+bootstrap_coefs_home <- matrix(NA, nrow = B, ncol = length(t))
+colnames(bootstrap_coefs) <- (1:121)
+bootstrap_ses <- bootstrap_coefs
+
+fitted_vals_home <- flm_home$yHat
+
+for(b in 1:B){
+  cat(paste0("\r", b))
+  resBoot <- scale(response - as.matrix(flm_home$yHat), scale = FALSE)[sample(1:nrow(flm_home$yHat), replace = TRUE),]
+  Ystar <- fitted_vals + resBoot
+  YList_boot <- MakeFPCAInputs(tVec = t, yVec = Ystar)
+  model_star <- FLM(Y = YList_boot, X = list(as.matrix(x_df1[, -1])), optnsListY = optnsFPCA)
+  bootstrap_coefs_home[b, ] <- model_star$betaList[[1]][1,]
+}
+
+taus <- apply(bootstrap_coefs_home, 2, sd)
+qbs <- abs(scale(bootstrap_coefs_home, center= colMeans(bootstrap_coefs_home), scale = taus))
+qcrit <- apply(qbs, 2, function(x) quantile(x, probs = 0.99))
+
+b1_Bootupper_Home <- colMeans(bootstrap_coefs_home) + qcrit * taus
+b1_Bootlower_Home <- colMeans(bootstrap_coefs_home) - qcrit * taus
+
+# plot(t,b1_Bootlower_Home, type = 'l', ylim = c(min(b1_Bootlower_Home), max(b1_Bootupper_Home)))
+# lines(t,b1_Bootupper_Home, type = 'l')
+# lines(t,flm_home$betaList[[1]][1,], type = 'l', lty = 3)
+# lines(t,colMeans(bootstrap_coefs_home), type = 'l', lty =2)
+```
+
+```{r}
+Home_df <- tibble(
+  t = t,
+  lower = b1_Bootlower_Home,
+  upper = b1_Bootupper_Home,
+  mean = colMeans(bootstrap_coefs_home),
+  true = flm_home$betaList[[1]][1, ]
+)
+
+Home_long <- Home_df %>%
+  pivot_longer(cols = c(mean, true), names_to = "type", values_to = "value")
+
+ggplot(Home_df, aes(x = t)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "lightgreen", alpha = 0.3) +
+  geom_line(data = Home_long, aes(y = value, color = type), size = 1) +
+  labs(
+    title = "Home Coefficient Function with 99% Bands",
+    y = "Coefficient Estimate", color = "Curve",
+    x = "Time Since Timeout (seconds)"
+  ) +
+  scale_color_manual(values = c("mean" = "green4", "true" = "black")) +
+  theme_minimal()
+```
+

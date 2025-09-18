@@ -1,0 +1,249 @@
+---
+title: "Stat 495 Project Proposal"
+author: "Nathan Chantry, Dallan Gardner, Layne Larson"
+format: pdf
+editor: visual
+---
+
+```{r, warning = FALSE, include = FALSE}
+library(ncaahoopR)
+library(tidyverse)
+library(stringr)
+library(refund)
+library(npreg)
+library(patchwork)
+library(fdapace)
+library(fda)
+library(reshape2)
+library(vroom)
+
+## Data Cleaning
+# ids <- get_game_ids('BYU')
+# 
+# pbp <- get_pbp_game(ids)
+# 
+# 
+# 
+# pbp <- pbp |>
+#   dplyr::select(game_id, home, secs_remaining, description, win_prob, naive_win_prob)
+# 
+# pbp <- pbp |>
+#   mutate(secs_elapsed = 2400 - secs_remaining) |>
+#   mutate(BYU_Timeout = ifelse(str_detect(description, 'BYU Timeout'), 1, 0)) |>
+#   mutate(Media_Timeout = ifelse(str_detect(description, 'Official TV Timeout'), 1, 0)) |>
+#   mutate(Opp_Timeout = ifelse((BYU_Timeout == 0 & Media_Timeout == 0 & str_detect(description, 'Timeout')), 1, 0)) |>
+#   mutate(naive_win_prob = ifelse((home != 'BYU'), 1 - naive_win_prob, naive_win_prob)) |>
+#   mutate(IsHome = (home == 'BYU')) |>
+#   dplyr::select(-description, -secs_remaining)
+
+pbp <- vroom('project.csv')
+
+
+max_time <- max(pbp$secs_elapsed)
+time_bins <- tibble(secs_elapsed = seq(0, max_time, by = 15))
+game_time_bins <- expand_grid(game_id = unique(pbp$game_id), time_bins)
+
+  
+df_filled <- pbp |>
+  mutate(secs_bin = round(secs_elapsed / 15) * 15) |>
+  group_by(game_id, secs_bin) |>
+  slice_min(abs(secs_elapsed - secs_bin)) |>
+  ungroup() |>
+  right_join(game_time_bins, by = c("game_id", "secs_bin" = "secs_elapsed")) |>
+  arrange(game_id, secs_bin) |>
+  group_by(game_id) |>
+  fill(naive_win_prob, home, win_prob, BYU_Timeout, Media_Timeout, Opp_Timeout, IsHome, .direction = "down") |>
+  mutate(naive_win_prob = if_else(secs_bin == 0, 0.5, naive_win_prob)) |>
+  distinct(secs_bin, .keep_all = TRUE) |>
+  ungroup()
+
+df_filled$naive_win_prob[is.na(df_filled$naive_win_prob)] <- .5
+```
+
+```{r, warning = FALSE, include = FALSE}
+```
+
+# BYU Basketball Win Probabilities (2024-2025 Season)
+
+By the mostly functional data analysts
+
+## Introduction
+
+In this project, we analyze NCAA men's basketball win probability data, with a focus on **BYU's 2024-2025 season**. Using data extracted from ESPN through the `ncaahoopR` package in R, we model how BYU's win probability evolves over the course of each game. By treating these probability curves as functional data, we can apply statistical techniques such as mean estimation, covariance analysis, and functional principal component analysis (FPCA) to uncover trends and patterns across multiple games.
+
+Our goal is to use this data-driven approach to answer key strategic questions, such as the impact of timeouts, the effect of home-court advantage, and how BYU's performance compares in different contexts (e.g., conference vs. non-conference games). These insights can help coaches, analysts, and fans better understand the dynamics of in-game decision-making and overall team performance.
+
+## Data Description
+
+The data for this analysis was collected from ESPN using the `ncaahoopR` package, which provides play-by-play information for NCAA basketball games. To make the data more structured and usable for functional analysis, we performed extensive **data cleaning and preprocessing**, including:
+
+-   **Binning time points**: Since raw win probability values are recorded at irregular time intervals, we standardized them by **binning timestamps into 15-second intervals**, ensuring consistent measurements across all games.
+
+-   **Selecting Naive Win Probability**: We opted to use **Naive Win Probability**, which starts every game at **0.5 (50%)** for both teams, rather than factoring in team strength, rankings, or previous performance. This choice allows for a more neutral analysis of in-game trends without external bias.
+
+<!-- -->
+
+-   **Structuring the data into a matrix**: After extracting the **binned time intervals and the corresponding Naive Win Probability**, we structured this information into a **data matrix**, where each row represents a game and each column represents a **specific time point** within the game. This structured format enables us to efficiently apply exploratory data analysis (EDA) techniques, such as computing mean win probability curves and analyzing covariance structures.
+
+With this cleaned and structured dataset, we can now explore win probability as a functional process and apply advanced statistical methods to gain meaningful insights into BYU's performance.
+
+## 1. Mean Estimation
+
+```{r, include = FALSE}
+# mean_curve <- ss(x = rep(s, n), 
+#                  y = as.vector(t(df_filled$naive_win_prob)),
+#                  nknots = 12,
+#                  method = 'GCV')
+# 
+# mean_curve$x <- 15*mean_curve$x
+# 
+# ggplot() + 
+#   geom_line(data = pbp, mapping = aes(x = secs_elapsed, y = naive_win_prob, group = game_id), color = 'gray79') + 
+#   geom_line(mapping = aes(x = mean_curve$x, y = mean_curve$y), col = 'blue', lwd = 1.25) + 
+#   labs(title = 'Mean Curve Estimate', x = 'Seconds Elapsed', y = 'Naive Win Probability') +
+#   theme_minimal() + 
+#   theme(plot.title = element_text(hjust = .5))
+
+
+```
+
+```{r, warning = FALSE, echo = FALSE}
+s <- 1:length(unique(df_filled$secs_bin))
+n <- length(unique(df_filled$game_id))
+
+df_wide <- df_filled |>
+  dplyr::select(game_id, naive_win_prob, secs_bin) |>
+  pivot_wider(
+    names_from = secs_bin,
+    values_from = naive_win_prob
+  ) |>
+  dplyr::select(-game_id) |>
+  as.matrix()
+
+L <- MakeFPCAInputs(tVec = s, yVec = df_wide)
+
+MC <- GetMeanCurve(Ly = L$Ly, Lt = L$Lt,
+                   optns = list('userBwMu' = 3, 
+                                'methodBwMu' = 'GMeanAndGCV',
+                                'kernel' = 'epan',
+                                'methodMuCovEst' = 'smooth'))
+
+sGrid <- MC$workGrid
+muHat <- MC$mu
+
+ggplot() + 
+  geom_line(data = pbp, mapping = aes(x = secs_elapsed, y = naive_win_prob, group = game_id), color = 'gray79') + 
+  geom_line(aes(x = sGrid*15, y = muHat), color = 'blue', lwd = 1.2) + 
+  labs(title = 'Mean Curve Estimate', x = 'Seconds Elapsed', y = 'Naive Win Probability') +
+  theme_minimal() + 
+  theme(plot.title = element_text(hjust = .5))
+```
+
+We used FPCA inputs to obtain a mean curve of our data, allowing the GMeanAndGCV method to automatically determine an appropriate bandwidth. From our plot of the mean curve, we observe that BYU tends to gain an early advantage, leading to a steady increase in win probability as the game progresses. However, there is a small dip at halftime, possibly reflecting a moment of reset or adjustments by the opposing team.
+
+After halftime, the win probability continues to rise, reaching approximately 70% and stabilizing with slight fluctuations for the remainder of the game. The individual game trajectories (in gray) indicate variability in outcomes, but the overall trend suggests that BYU generally builds and maintains an advantage over time in the current season.
+
+## 2. Covariance Estimation
+
+```{r, warning = FALSE, echo = FALSE}
+Cov <- GetCovSurface(Ly = L$Ly, Lt = L$Lt, 
+                     optns = list('methodBwCov' = 'GCV', 
+                                  'kernel' = 'epan',
+                                  'methodMuCovEst' = 'smooth'))
+
+Covdf <- expand.grid(1:161, 1:161)
+
+Covdf$CS <- c(Cov$cov)
+
+Covplot1 <- ggplot(Covdf, aes(x = Var1, y = Var2, fill = CS)) + 
+  geom_raster() + 
+  scale_fill_viridis_c() + 
+  xlab('s') + ylab('t') + theme_bw() + 
+  ggtitle('Default')
+
+Covplot1
+
+var_est <- diag(Cov$cov)
+
+corr <- cov2cor(Cov$cov)
+
+meltedcor <- melt(corr)
+
+
+p2 <- ggplot(mapping = aes(x = meltedcor$Var1, 
+                           y = meltedcor$Var2, 
+                           color = meltedcor$value)) + 
+  geom_point()
+# p2
+
+p1 <- ggplot(data = data.frame(x = 1:161 * 15, 
+                               y = var_est, 
+                               cor = corr), 
+       mapping = aes(x = x, y = y)) + 
+  geom_line(lwd = 1, color = 'cornflowerblue')
+# p1
+```
+
+Using the previously constructed FPCA inputs, we generated the covariance estimate presented in the first plot. This estimate highlights a clear trend: covariance increases steadily as the game progresses. This suggests that as more time elapses in a basketball game, win probability values exhibit stronger dependencies across time points, reflecting the evolving dynamics of game play. This pattern is further reinforced by the third plot, which illustrates the trend in variance. The variance estimate follows a smooth upward trajectory, resembling an exponential pattern, implying that uncertainty or fluctuations in win probability become more pronounced as the game nears its conclusion.
+
+The second plot, which visualizes the correlation between time points in the game, provides a more interpretable perspective on these relationships. The correlation matrix reveals a strong region of high correlation along the diagonal, indicating that win probability at any given time point is most strongly correlated with itself and nearby time points. As time progresses, this correlation structure intensifies, reinforcing the idea that later stages of the game exhibit stronger dependencies between consecutive moments. This finding aligns well with the covariance estimate and variance trends, collectively indicating that as a basketball game unfolds, win probability data becomes more structured and interdependent.
+
+## 3. FPCA
+
+```{r, warning=FALSE, echo = FALSE}
+pca <- prcomp(df_wide, center = TRUE, scale. = FALSE)
+
+lab_fpca <- pca$sdev^2 / sum(pca$sdev^2)
+phi_fpca <- pca$rotation
+scores_pca <- pca$x
+
+FPCA <- fpca.face(Y = df_wide, argvals = s, knots = 20, center = FALSE, npc = 4, var = TRUE)
+PhiSmooth <- FPCA$efunctions
+lambdaSmooth <- FPCA$evalues
+
+component <- rep(c('j = 1', 'j = 2', 'j = 3', 'j = 4'), each = length(s))
+
+smoothFPCAplot <- ggplot(mapping = aes(x = rep(s, 4),
+                                       y = c(PhiSmooth[, 1:4]),
+                                       color = component)) + 
+  geom_line(lwd = 1)
+
+FVEPlot <- ggplot(mapping = aes(x = 1:20, 
+                                 y = cumsum(lab_fpca[1:20])/sum(lab_fpca))) + 
+  geom_line() + geom_point() + 
+  labs(x = 'Principle Components')
+
+smoothFPCAplot + FVEPlot
+```
+
+We used the prcomp() function to perform Principal Component Analysis (PCA) and construct principal components from our dataset. This method centers and scales the variables by default, ensuring that each feature contributes equally to the analysis. After examining the proportion of variance explained by each principal component, we determined that the first four principal components account for over 95% of the total variance in the data. This indicates that these components capture the majority of the information present in the original dataset while reducing its dimensionality. Therefore, for subsequent analyses, we will focus on the first four principal components, allowing us to simplify the dataset while retaining most of its variability and structure.
+
+## 4. Outlier Detection/Removal
+
+```{r, warning = FALSE, echo = FALSE, message = FALSE}
+fbplot(t(df_wide), ylim = c(0, 1))
+```
+
+After constructing our functional boxplot, we determined that there are approximately 8 outlier curves in our dataset. These were typically games that ended in lopsided scores, which meant that the win probability curve for that game quickly converged to either 0 or 1 faster than our boxplot bounds. For each of these curves, we will examine the percentage of time points that fall outside of the boxplot bounds to determine which curves to eliminate from our analysis.
+
+### Scientific Questions
+
+#### 1. Do timeouts have a significant effect on win probability?
+
+Timeouts are a crucial strategic tool in basketball, often used to stop an opposing team’s momentum, rest players, or adjust tactics. By categorizing timeouts into BYU timeouts, opposing team timeouts, and media timeouts, we can examine their immediate impact on BYU’s win probability. We will assess changes in win probability two minutes after a timeout compared to its value at the timeout call. This analysis is valuable for coaches and analysts seeking to understand how effectively BYU utilizes timeouts and whether certain types of timeouts yield more favorable outcomes.
+
+#### 2. Is there a significant difference in BYU’s win probability in conference vs. non-conference matchups?
+
+Conference play typically features more familiar opponents and higher stakes, while non-conference games may involve teams of varying skill levels. By analyzing win probability trends across these two categories, we can determine whether BYU performs differently against conference opponents. This insight is relevant to coaches, analysts, and sports commentators who want to assess the team's ability to compete within their conference and identify potential adjustments needed for postseason success.
+
+#### 3. Is there a significant advantage in playing at home?
+
+Home-court advantage is a well-documented phenomenon in sports, often attributed to factors such as crowd support, travel fatigue for opponents, and familiarity with the court. By comparing win probability trends for home vs. away games, we can quantify the extent of BYU’s home-court advantage. This analysis can help teams optimize their game strategies and provide useful insights for sports betting, fan engagement, and scheduling decisions.
+
+#### 4. How does BYU’s win probability compare across different seasons, particularly with changes in coaching staff and roster?
+
+Comparing win probability curves from the current season (2024-2025) to previous seasons allows us to evaluate the impact of coaching strategies and roster changes. If significant differences exist, it could suggest that certain coaching styles or player compositions are more effective. This is crucial for athletic directors, recruiters, and coaching staff when making long-term strategic decisions about team development.
+
+#### 5. Are certain game scenarios (e.g., close games, blowouts, early vs. late-game performance) associated with different win probability trends?
+
+Some teams excel in close, high-pressure situations, while others may dominate early but struggle to close out games. By categorizing games based on margin of victory or deficit at key time points, we can analyze whether BYU’s win probability behaves differently in various game scenarios. This information is valuable for coaches focusing on mental toughness, late-game strategies, and player development.

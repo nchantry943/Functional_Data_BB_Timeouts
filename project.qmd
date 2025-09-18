@@ -1,0 +1,111 @@
+---
+title: "Project"
+format: html
+editor: visual
+---
+
+```{r, warning = FALSE, include = FALSE}
+library(ncaahoopR)
+library(stringr)
+library(refund)
+library(npreg)
+library(patchwork)
+library(fdapace)
+library(fda)
+library(reshape2)
+library(tidyverse)
+library(dplyr)
+
+## Data Cleaning
+ids <- get_game_ids('BYU')
+
+pbp <- get_pbp_game(ids)
+
+
+
+# Initial filtering and timeout classification
+df <- pbp |>
+  filter(date < '2025-03-09') %>%
+  mutate(
+    secs_elapsed = 2400 - secs_remaining,
+    BYU_Timeout = as.integer(str_detect(description, 'BYU Timeout')),
+    Media_Timeout = as.integer(str_detect(description, 'Official TV Timeout')),
+    Opp_Timeout = as.integer(str_detect(description, 'Timeout') & 
+                              !BYU_Timeout & !Media_Timeout),
+    naive_win_prob = if_else(home != 'BYU', 1 - naive_win_prob, naive_win_prob),
+    IsHome = ifelse(home == 'BYU', 1,0)
+  )  %>% dplyr::select(game_id, home, secs_elapsed, win_prob, naive_win_prob,
+         BYU_Timeout, Media_Timeout, Opp_Timeout, IsHome)
+
+# Bin the data into 15-second intervals and fill missing values
+max_time <- max(df$secs_elapsed)
+time_bins <- tibble(secs_elapsed = seq(0, max_time, by = 15))
+game_time_bins <- expand_grid(game_id = unique(df$game_id), time_bins)
+
+df_filled <- df |>
+  mutate(secs_bin = round(secs_elapsed / 15) * 15) |>
+  group_by(game_id, secs_bin) |>
+  slice_min(abs(secs_elapsed - secs_bin)) |>
+  ungroup() |>
+  right_join(game_time_bins, by = c("game_id", "secs_bin" = "secs_elapsed")) |>
+  arrange(game_id, secs_bin) |>
+  group_by(game_id) |>
+  fill(naive_win_prob, home, win_prob, BYU_Timeout, 
+       Media_Timeout, Opp_Timeout, IsHome, .direction = "down") |>
+  mutate(
+    naive_win_prob = if_else(is.na(naive_win_prob) | secs_bin == 0, 0.5, naive_win_prob),
+    naive_log_odds = log(naive_win_prob / (1 - naive_win_prob))
+  ) |>
+  distinct(secs_bin, .keep_all = TRUE) |>
+  ungroup()
+
+```
+
+```{r}
+# NOT CURRENTLY USING THIS CRAP
+
+c <- 120
+
+timeouts <- df_filled |>
+  filter(BYU_Timeout == 1 | Media_Timeout == 1 | Opp_Timeout == 1) |>
+  dplyr::select(game_id, timeout_time = secs_bin, BYU_Timeout, Media_Timeout, Opp_Timeout) |>
+  arrange(game_id, timeout_time) |>
+  mutate(timeout_id = row_number())
+
+df2 <- df_filled %>% 
+  dplyr::select(game_id, IsHome, secs_bin, naive_log_odds, BYU_Timeout, Media_Timeout, Opp_Timeout) %>% 
+  filter(secs_bin <= 1800)
+
+# Join timeout IDs back to data 
+post_timeout_data <- df_filled |>
+  inner_join(timeouts, by = "game_id", 'secs_bin'='timeout_time') |>
+  filter(secs_bin > timeout_time & secs_bin <= timeout_time + c) |>
+  dplyr::select(-timeout_time)
+
+
+```
+
+```{r}
+
+tos <- df %>% 
+  mutate(timeout_ID = 
+           ifelse((BYU_Timeout == 1 | Media_Timeout == 1 | Opp_Timeout == 1),
+                  as.numeric(paste0(str_sub(game_id, start=-5),as.character(secs_elapsed))), NA),
+         last_timeout = ifelse((BYU_Timeout == 1 | Media_Timeout == 1 | Opp_Timeout == 1),
+                  secs_elapsed, NA)) %>% 
+  fill(last_timeout, .direction = 'down') %>% 
+  filter(secs_elapsed - last_timeout <=120) %>% 
+  filter(secs_elapsed <=1800) %>% 
+  mutate(naive_log_odds = log(naive_win_prob/(1-naive_win_prob)))
+
+tos2 <- tos %>% filter(!is.na(timeout_ID)) %>% dplyr::select(game_id, timeout_id = timeout_ID, secs_elapsed) 
+
+
+
+time_bins <- tibble(secs_elapsed = seq(0, 120, by = 1))
+to_bins <- expand_grid(timeout_id = unique(tos2$timeout_id), time_bins)
+
+game_time <- to_bins$secs_elapsed + rep(unique(tos2$secs_elapsed), each = 121)
+
+
+```
